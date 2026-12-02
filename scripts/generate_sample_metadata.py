@@ -29,6 +29,8 @@ import argparse
 import csv
 import math
 import random
+import shutil
+import subprocess
 import zlib
 from pathlib import Path
 
@@ -133,6 +135,32 @@ def _draw_fish(frame, cx, cy, size, color, heading):
     cv2.circle(frame, eye, max(1, int(size * 0.04)), (20, 20, 20), -1)
 
 
+def _ffmpeg_video_writer(path: Path, fps: int, size: tuple[int, int]) -> subprocess.Popen:
+    """H.264 writer that pipes raw frames to ffmpeg with libx264.
+
+    Pip's Linux OpenCV has no H.264 encoder, so cv2.VideoWriter with avc1 fails there
+    (``RuntimeError: cv2 could not open H.264 writer``) and the mp4v fallback makes each
+    video ~17 MB instead of ~2.5 MB. ffmpeg is already a requirement for this repo, and
+    the same command works on Linux, macOS and Windows.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("ffmpeg is required to generate sample videos but was not found on PATH")
+    w, h = size
+    return subprocess.Popen(
+        [
+            ffmpeg, "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps),
+            "-i", "-",
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(path),
+        ],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
 def write_video(rel_key: str, drop_id: str, duration_seconds: int) -> None:
     """Full-length video, tiny file: static seafloor everywhere except one minute
     of swimming fish at FISH_START-FISH_END. H.264 spends bytes only where
@@ -178,26 +206,36 @@ def write_video(rel_key: str, drop_id: str, duration_seconds: int) -> None:
         for _ in range(int(frame_rng.integers(3, 6)))
     ]
 
-    writer = cv2.VideoWriter(
-        str(path), cv2.VideoWriter_fourcc(*"avc1"), VIDEO_FPS, (w, h)
-    )
-    if not writer.isOpened():
-        raise RuntimeError(f"cv2 could not open H.264 writer for {path}")
-
-    static = label(base.copy())
-    for _ in range(FISH_START_SECONDS * VIDEO_FPS):
-        writer.write(static)
-    for i in range((FISH_END_SECONDS - FISH_START_SECONDS) * VIDEO_FPS):
-        frame = base.copy()
-        for f in fish:
-            travel = f["offset"] + f["heading"] * f["speed"] * i
-            cx = travel % (w + 200) - 100  # swim off one edge, re-enter the other
-            cy = f["y"] + 15 * math.sin(f["phase"] + i / 8)
-            _draw_fish(frame, cx, cy, f["size"], f["color"], f["heading"])
-        writer.write(label(frame))
-    for _ in range((duration_seconds - FISH_END_SECONDS) * VIDEO_FPS):
-        writer.write(static)
-    writer.release()
+    # Frames are BGR numpy arrays, matching ffmpeg's bgr24 raw input. The static
+    # head and tail are one identical frame, so its bytes are encoded once here.
+    writer = _ffmpeg_video_writer(path, VIDEO_FPS, (w, h))
+    static = label(base.copy()).tobytes()
+    try:
+        for _ in range(FISH_START_SECONDS * VIDEO_FPS):
+            writer.stdin.write(static)
+        for i in range((FISH_END_SECONDS - FISH_START_SECONDS) * VIDEO_FPS):
+            frame = base.copy()
+            for f in fish:
+                travel = f["offset"] + f["heading"] * f["speed"] * i
+                cx = travel % (w + 200) - 100  # swim off one edge, re-enter the other
+                cy = f["y"] + 15 * math.sin(f["phase"] + i / 8)
+                _draw_fish(frame, cx, cy, f["size"], f["color"], f["heading"])
+            writer.stdin.write(label(frame).tobytes())
+        for _ in range((duration_seconds - FISH_END_SECONDS) * VIDEO_FPS):
+            writer.stdin.write(static)
+    except BrokenPipeError:
+        # ffmpeg died mid-write: its stderr says why; surface that instead of the bare pipe error.
+        # (communicate() can't be used here: stdin was already closed, and it flushes it.)
+        writer.stdin.close()
+        err = writer.stderr.read()
+        writer.wait()
+        raise RuntimeError(f"ffmpeg failed writing {path}: {err.decode(errors='replace').strip()}") from None
+    _, err = writer.communicate()
+    if writer.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg failed writing {path} (exit {writer.returncode}): "
+            f"{err.decode(errors='replace').strip()}"
+        )
     print(
         f"wrote {duration_seconds}s video ({path.stat().st_size / 1e6:.1f} MB) → {path}"
     )
